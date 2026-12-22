@@ -7,17 +7,14 @@ const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.ur
 };
 const storagePrefix = pkg.name;
 
-test("two-player flow renders join + commit phase without crashing", async ({
-  browser,
-  baseURL,
-}) => {
+test("two-player flow renders join without crashing", async ({ browser, baseURL }) => {
   const { a, b, cleanup } = await openTwoPeers(browser, baseURL ?? "", { storagePrefix });
   try {
     await a.getByPlaceholder("your name").fill("alice");
     await b.getByPlaceholder("your name").fill("bob");
 
-    await a.getByRole("button", { name: /join — commit a salt/ }).click();
-    await b.getByRole("button", { name: /join — commit a salt/ }).click();
+    await a.getByRole("button", { name: /join the game/ }).click();
+    await b.getByRole("button", { name: /join the game/ }).click();
 
     await expect(a.locator(".viral-tags")).toContainText("alice");
     await expect(a.locator(".viral-tags")).toContainText("bob");
@@ -31,7 +28,7 @@ test("two-player flow renders join + commit phase without crashing", async ({
  * The advertised core action: a commit-reveal SECRET ROLE DEAL that crosses
  * the mesh — each peer privately sees only its own role, the werewolf differs,
  * and the deal is dealt identically on every peer from the shared revealed
- * salts (no central dealer, no leak).
+ * salts (no central dealer).
  *
  * Needs 3+ players (start is gated on `playerList.length >= 3` and the role
  * pool for 3 is [Werewolf, Werewolf, Seer]). openTwoPeers exposes the shared
@@ -62,10 +59,10 @@ test("secret role deal crosses the mesh: each peer privately sees its own role a
       [c, "carol"],
     ];
 
-    // Everyone names themselves and joins (commits a salt).
+    // Everyone names themselves and joins.
     for (const [page, who] of peers) {
       await page.getByPlaceholder("your name").fill(who);
-      await page.getByRole("button", { name: /join — commit a salt/ }).click();
+      await page.getByRole("button", { name: /join the game/ }).click();
     }
 
     // All three players propagate to every peer.
@@ -73,16 +70,8 @@ test("secret role deal crosses the mesh: each peer privately sees its own role a
       await expect(page.locator(".viral-status").first()).toContainText("3 players");
     }
 
-    // A starts the game; the phase change must cross the mesh to B and C.
+    // A starts the game; every phone commits and reveals on its own.
     await a.getByRole("button", { name: /start game/ }).click();
-    for (const [page] of peers) {
-      await expect(page.getByRole("button", { name: /reveal my salt/ })).toBeVisible();
-    }
-
-    // Each peer reveals its own salt (the commit-reveal step).
-    for (const [page] of peers) {
-      await page.getByRole("button", { name: /reveal my salt/ }).click();
-    }
 
     // Once all salts are in, every peer derives and displays ITS OWN role.
     const roles: string[] = [];
