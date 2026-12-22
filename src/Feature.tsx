@@ -2,20 +2,18 @@ import { useEffect, useState } from "react";
 import {
   MeshNameInput,
   PersonalQR,
-  commit,
-  randomSalt,
-  combineSalts,
   makeScanPayload,
+  useFairRng,
   type MeshConfig,
   type YRoom,
 } from "@baditaflorin/mesh-common";
 
 type Props = { room: YRoom | null; config: MeshConfig };
-type Player = { name: string; saltCommit: string };
-type Reveals = Record<string, string>; // peerId -> salt
+type Player = { name: string };
+/** A deal lists who is in it, fixed when the game starts. */
+type Deal = { players: string[] };
 
 const NAME_KEY = (p: string) => `${p}:displayName`;
-const SECRET_KEY = (p: string, peerId: string) => `${p}:wolf:secret:${peerId}`;
 
 const ROLES = [
   "Werewolf",
@@ -27,6 +25,13 @@ const ROLES = [
   "Villager",
   "Villager",
 ];
+
+/** Who the current game was dealt to, or null in the lobby. Anyone can write the doc. */
+function dealtPlayers(value: unknown): string[] | null {
+  const players = (value as { players?: unknown } | undefined)?.players;
+  if (!Array.isArray(players)) return null;
+  return players.filter((id): id is string => typeof id === "string");
+}
 
 export function Feature({ room, config }: Props) {
   if (!room) {
@@ -52,7 +57,7 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
 
   useEffect(() => {
     const ps = room.doc.getMap<Player>("players");
-    const meta = room.doc.getMap<string | Reveals>("meta");
+    const meta = room.doc.getMap<Deal>("meta");
     const cb = () => rerender((n) => n + 1);
     ps.observe(cb);
     meta.observe(cb);
@@ -63,60 +68,32 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
   }, [room]);
 
   const players = room.doc.getMap<Player>("players");
-  const meta = room.doc.getMap<string | Reveals>("meta");
-  const phase = (meta.get("phase") as string) ?? "lobby";
-  const reveals = (meta.get("reveals") as Reveals | undefined) ?? {};
-
-  const join = async () => {
-    if (!name.trim()) return;
-    const salt = randomSalt();
-    const c = await commit("salt", salt);
-    localStorage.setItem(SECRET_KEY(config.storagePrefix, room.peerId), salt);
-    players.set(room.peerId, { name: name.trim(), saltCommit: c.hash });
-  };
-
-  const startGame = () => meta.set("phase", "reveal-salts");
-
-  const revealSalt = () => {
-    const salt = localStorage.getItem(SECRET_KEY(config.storagePrefix, room.peerId));
-    if (!salt) return;
-    const r: Reveals = { ...reveals, [room.peerId]: salt };
-    meta.set("reveals", r);
-  };
+  const meta = room.doc.getMap<Deal>("meta");
+  const dealt = dealtPlayers(meta.get("deal"));
+  const phase = dealt === null ? "lobby" : "dealt";
 
   const playerList: Array<Player & { id: string }> = [];
   players.forEach((p, k) => playerList.push({ ...p, id: k }));
   playerList.sort((a, b) => a.id.localeCompare(b.id));
 
-  // Once all salts revealed, compute role assignment deterministically
-  let myRole: string | null = null;
-  let roleAssignments: Map<string, string> | null = null;
-  if (playerList.length > 0 && Object.keys(reveals).length === playerList.length) {
-    const salts = playerList.map((p) => reveals[p.id]!).filter(Boolean);
-    if (salts.length === playerList.length) {
-      const seed = combineSalts(salts);
-      // Build deterministic permutation
-      const ordered = playerList.slice().sort((a, b) => a.id.localeCompare(b.id));
-      let s = Math.floor(seed * 0xffffffff);
-      const rng = () => {
-        s = (s + 0x6d2b79f5) >>> 0;
-        let t = s;
-        t = Math.imul(t ^ (t >>> 15), t | 1);
-        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-      };
-      const rolePool = ROLES.slice(0, ordered.length);
-      // Fisher-Yates with seeded rng
-      for (let i = rolePool.length - 1; i > 0; i--) {
-        const j = Math.floor(rng() * (i + 1));
-        const tmp = rolePool[i]!;
-        rolePool[i] = rolePool[j]!;
-        rolePool[j] = tmp;
-      }
-      roleAssignments = new Map(ordered.map((p, i) => [p.id, rolePool[i]!]));
-      myRole = roleAssignments.get(room.peerId) ?? null;
-    }
-  }
+  const rng = useFairRng(room, "werewolf-roles", { peerIds: dealt ?? [], minContributors: 3 });
+  // A phone left out of the deal had no say in it, so it shows no role.
+  const inDeal = dealt?.includes(room.peerId) ?? false;
+  const ids = [...new Set(dealt)].sort();
+  const roles = rng.shuffle(ids.map((_, i) => ROLES[i] ?? "Villager"));
+  const myRole = inDeal && rng.ready ? (roles[ids.indexOf(room.peerId)] ?? null) : null;
+
+  const join = () => {
+    if (!name.trim()) return;
+    players.set(room.peerId, { name: name.trim() });
+  };
+
+  const startGame = () => {
+    room.doc.transact(() => {
+      rng.rerollRound(); // every phone draws a fresh salt
+      meta.set("deal", { players: playerList.map((p) => p.id) });
+    });
+  };
 
   const myPayload = makeScanPayload(room.roomId, room.peerId, name.trim() || "anon");
   const amInGame = players.has(room.peerId);
@@ -126,8 +103,7 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
       <header>
         <h1>werewolf roles</h1>
         <p className="viral-status">
-          {playerList.length} players · phase: {phase} · {Object.keys(reveals).length}/
-          {playerList.length} salts revealed
+          {playerList.length} players · phase: {phase}
         </p>
       </header>
 
@@ -143,7 +119,7 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
         <>
           {!amInGame ? (
             <button type="button" className="viral-primary" onClick={join} disabled={!name.trim()}>
-              ✓ join — commit a salt
+              ✓ join the game
             </button>
           ) : (
             <button
@@ -158,23 +134,18 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
         </>
       )}
 
-      {phase === "reveal-salts" && (
-        <>
-          {!(room.peerId in reveals) ? (
-            <button type="button" className="viral-primary" onClick={revealSalt}>
-              🔓 reveal my salt
-            </button>
-          ) : myRole ? (
-            <div className={`wf-role wf-role-${myRole.toLowerCase()}`}>
-              your role: <strong>{myRole}</strong>
-            </div>
-          ) : (
-            <p className="viral-empty">
-              waiting for {playerList.length - Object.keys(reveals).length} more salts…
-            </p>
-          )}
-        </>
-      )}
+      {phase === "dealt" &&
+        (myRole ? (
+          <div className={`wf-role wf-role-${myRole.toLowerCase()}`}>
+            your role: <strong>{myRole}</strong>
+          </div>
+        ) : (
+          <p className="viral-empty">
+            {inDeal
+              ? `waiting for all ${ids.length} phones in this game…`
+              : "this game was dealt without you"}
+          </p>
+        ))}
 
       <section>
         <h2 className="viral-section-title">players ({playerList.length})</h2>
@@ -183,7 +154,7 @@ function Body({ room, config }: { room: YRoom; config: MeshConfig }) {
             <li key={p.id} className={p.id === room.peerId ? "is-me" : ""}>
               <strong>{p.name}</strong>{" "}
               <span style={{ opacity: 0.5 }}>
-                {p.id in reveals ? "✓ revealed" : "🔒 committed"}
+                {dealt === null ? "✓ joined" : dealt.includes(p.id) ? "🎭 playing" : "sitting out"}
               </span>
             </li>
           ))}
